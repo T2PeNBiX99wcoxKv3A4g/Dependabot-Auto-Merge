@@ -1,129 +1,169 @@
 name: Dependabot Auto Merge
 
+# Shared implementation for the Dependabot auto-merge caller workflows.
+#
+# Callers trigger it from `pull_request` and grant contents/pull-requests/issues
+# write access. This workflow only talks to the GitHub API: it never checks out
+# the pull request, never runs code from it, and verifies the author itself.
 on:
   workflow_call:
+    inputs:
+      merge-method:
+        description: Merge method used when enabling auto-merge (merge, squash or rebase).
+        required: false
+        type: string
+        default: merge
+      wait-attempts:
+        description: How many times to poll the pull request while GitHub computes mergeability.
+        required: false
+        type: number
+        default: 60
+      wait-seconds:
+        description: Seconds to wait between mergeability polls.
+        required: false
+        type: number
+        default: 2
+      comment-on-skip:
+        description: Post a comment on pull requests that Dependabot did not open.
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   automerge:
     runs-on: ubuntu-latest
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      GH_REPO: ${{ github.repository }}
-      LOOP_COUNT: 60
+    timeout-minutes: 15
 
     steps:
-      - name: Check pull request
-        id: check
-        env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          for ((i=1; i<=LOOP_COUNT; i++)); do
-            PR=$(gh api \
-              "/repos/${{ github.repository }}/pulls/$PR_NUMBER")
+      - name: Approve and enable auto-merge
+        uses: actions/github-script@v8
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const { owner, repo } = context.repo;
+            const prNumber = context.payload.pull_request?.number;
 
-            AUTHOR=$(echo "$PR" | jq -r '.user.login')
-            MERGEABLE=$(echo "$PR" | jq -r '.mergeable')
-            MERGEABLE_STATE=$(echo "$PR" | jq -r '.mergeable_state')
+            const mergeMethod = '${{ inputs.merge-method }}';
+            const waitAttempts = Number(${{ inputs.wait-attempts }}) || 60;
+            const waitSeconds = Number(${{ inputs.wait-seconds }}) || 2;
+            const commentOnSkip = '${{ inputs.comment-on-skip }}' === 'true';
 
-            if [ "$MERGEABLE" != "null" ] && [ "$MERGEABLE_STATE" != "unknown" ]; then
-              break
-            fi
+            const APPROVE_BODY = 'Automatically approved because this pull request was opened by Dependabot.';
+            const SKIP_BODY = 'This pull request will not be automatically merged because it was not opened by Dependabot.';
+            const CONFLICT_BODY = 'This Dependabot pull request has merge conflicts and cannot be automatically merged. Please resolve the conflicts manually.';
+            const REBASE_BODY = '@dependabot rebase';
 
-            echo "Waiting for mergeable state calculation... ($i/$LOOP_COUNT)"
-            sleep 2
-          done
+            if (!prNumber) {
+              core.warning('No pull_request in the event payload; nothing to do.');
+              return;
+            }
 
-          echo "Author: $AUTHOR"
-          echo "Mergeable: $MERGEABLE"
-          echo "Mergeable state: $MERGEABLE_STATE"
+            const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-          echo "author=$AUTHOR" >> "$GITHUB_OUTPUT"
-          echo "mergeable=$MERGEABLE" >> "$GITHUB_OUTPUT"
-          echo "mergeable_state=$MERGEABLE_STATE" >> "$GITHUB_OUTPUT"
+            const listComments = () =>
+              github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: prNumber, per_page: 100 });
 
-          REBASE_COUNT=$(gh api \
-            "/repos/${{ github.repository }}/issues/$PR_NUMBER/comments?per_page=100" \
-            --jq '[.[] | select(.body | contains("@dependabot rebase"))] | length')
+            const hasComment = async (needle) =>
+              (await listComments()).some((comment) => (comment.body ?? '').includes(needle));
 
-          echo "Rebase count: $REBASE_COUNT"
-          echo "rebase_count=$REBASE_COUNT" >> "$GITHUB_OUTPUT"
+            const postComment = async (body) => {
+              await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body });
+              core.info(`Comment posted: ${body}`);
+            };
 
-      - name: Stop if mergeable state is still unknown
-        if: >
-          steps.check.outputs.mergeable == 'null' ||
-          steps.check.outputs.mergeable_state == 'unknown'
-        run: |
-          echo "Unable to determine pull request mergeability."
-          exit 1
+            // Commenting is idempotent so that a `synchronize` run does not repeat it.
+            const postCommentOnce = async (needle, body) => {
+              if (await hasComment(needle)) {
+                core.info(`Comment already present: ${needle}`);
+                return false;
+              }
+              await postComment(body);
+              return true;
+            };
 
-      - name: Comment on non-Dependabot pull request
-        if: steps.check.outputs.author != 'dependabot[bot]'
-        env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          gh api \
-            --method POST \
-            "/repos/${{ github.repository }}/issues/$PR_NUMBER/comments" \
-            -f body='This pull request will not be automatically merged because it was not opened by Dependabot.'
+            core.info(`Pull request: ${owner}/${repo}#${prNumber}`);
 
-      - name: Request rebase on merge conflict
-        if: >
-          steps.check.outputs.author == 'dependabot[bot]' &&
-          (
-            steps.check.outputs.mergeable == 'false' ||
-            steps.check.outputs.mergeable_state == 'dirty'
-          ) &&
-          steps.check.outputs.rebase_count == '0'
-        env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          gh api \
-            --method POST \
-            "/repos/${{ github.repository }}/issues/$PR_NUMBER/comments" \
-            -f body='@dependabot rebase'
+            let pr;
+            for (let attempt = 1; attempt <= waitAttempts; attempt += 1) {
+              ({ data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber }));
+              if (pr.state !== 'open') {
+                core.info(`Pull request #${prNumber} is ${pr.state}; nothing to do.`);
+                return;
+              }
+              if (pr.mergeable !== null && pr.mergeable_state !== 'unknown') break;
+              core.info(`Mergeability not computed yet (${attempt}/${waitAttempts})...`);
+              if (attempt < waitAttempts) await sleep(waitSeconds * 1000);
+            }
 
-      - name: Comment on merge conflict
-        if: >
-          steps.check.outputs.author == 'dependabot[bot]' &&
-          (
-            steps.check.outputs.mergeable == 'false' ||
-            steps.check.outputs.mergeable_state == 'dirty'
-          ) &&
-          steps.check.outputs.rebase_count != '0'
-        env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          gh api \
-            --method POST \
-            "/repos/${{ github.repository }}/issues/$PR_NUMBER/comments" \
-            -f body='This Dependabot pull request has merge conflicts and cannot be automatically merged. Please resolve the conflicts manually.'
+            core.info(`Author: ${pr.user.login}`);
+            core.info(`Mergeable: ${pr.mergeable} (${pr.mergeable_state})`);
 
-      - name: Approve Dependabot pull request
-        if: >
-          steps.check.outputs.author == 'dependabot[bot]' &&
-          steps.check.outputs.mergeable != 'false' &&
-          steps.check.outputs.mergeable_state != 'dirty'
-        env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          gh pr review "$PR_NUMBER" \
-            --repo "$GH_REPO" \
-            --approve \
-            --body 'Automatically approved because this pull request was opened by Dependabot.'
+            if (pr.user.login !== 'dependabot[bot]') {
+              if (commentOnSkip) await postCommentOnce('will not be automatically merged', SKIP_BODY);
+              else core.info('Not opened by Dependabot; skipping without commenting.');
+              return;
+            }
 
-      - name: Enable auto-merge for Dependabot pull request
-        if: >
-          steps.check.outputs.author == 'dependabot[bot]' &&
-          steps.check.outputs.mergeable != 'false' &&
-          steps.check.outputs.mergeable_state != 'dirty'
-        env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          echo "Enabling auto-merge for Dependabot PR #$PR_NUMBER..."
+            if (pr.draft) {
+              core.info('Pull request is a draft; waiting for ready_for_review.');
+              return;
+            }
 
-          gh pr merge "$PR_NUMBER" \
-            --repo "$GH_REPO" \
-            --auto \
-            --merge
+            if (pr.mergeable === null || pr.mergeable_state === 'unknown') {
+              core.warning(`GitHub did not compute mergeability for #${prNumber} within ${waitAttempts * waitSeconds}s; skipping this run.`);
+              return;
+            }
 
-          echo "Auto-merge enabled successfully for PR #$PR_NUMBER."
+            if (pr.mergeable === false || pr.mergeable_state === 'dirty') {
+              if (!(await postCommentOnce(REBASE_BODY, REBASE_BODY))) {
+                await postCommentOnce('cannot be automatically merged', CONFLICT_BODY);
+              }
+              return;
+            }
+
+            if (pr.mergeable_state === 'behind') {
+              await postCommentOnce(REBASE_BODY, REBASE_BODY);
+              return;
+            }
+
+            const reviews = await github.paginate(github.rest.pulls.listReviews, {
+              owner,
+              repo,
+              pull_number: prNumber,
+              per_page: 100,
+            });
+            const alreadyApproved = reviews.some(
+              (review) => review.state === 'APPROVED' && (review.user?.login ?? '').startsWith('github-actions'),
+            );
+
+            if (alreadyApproved) {
+              core.info('Already approved by this workflow.');
+            } else {
+              await github.rest.pulls.createReview({
+                owner,
+                repo,
+                pull_number: prNumber,
+                event: 'APPROVE',
+                body: APPROVE_BODY,
+              });
+              core.info('Approved the pull request.');
+            }
+
+            try {
+              await github.graphql(
+                'mutation($pullRequestId: ID!, $mergeMethod: PullRequestMergeMethod!) {' +
+                  ' enablePullRequestAutoMerge(input: { pullRequestId: $pullRequestId, mergeMethod: $mergeMethod }) {' +
+                  ' pullRequest { number autoMergeRequest { enabledAt } } } }',
+                { pullRequestId: pr.node_id, mergeMethod: mergeMethod.toUpperCase() },
+              );
+              core.info(`Auto-merge enabled with the ${mergeMethod} method.`);
+            } catch (error) {
+              const message = error?.message ?? String(error);
+              if (/already enabled/i.test(message)) {
+                core.info('Auto-merge was already enabled.');
+              } else if (/auto.?merge is not allowed|not allowed for this repository/i.test(message)) {
+                core.warning('Auto-merge is disabled for this repository; enable "Allow auto-merge" in the repository settings.');
+              } else {
+                throw error;
+              }
+            }
