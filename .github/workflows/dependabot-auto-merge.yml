@@ -161,6 +161,12 @@ jobs:
               const message = error?.message ?? String(error);
               if (/already enabled/i.test(message)) {
                 core.info('Auto-merge was already enabled.');
+              } else if (/is in (clean|unstable) status/i.test(message)) {
+                // GitHub refuses to enable auto-merge when there is nothing to wait for.
+                // The pull request is mergeable now (required reviews/checks are met), so merge it directly.
+                core.info('Auto-merge is not needed because the pull request can be merged now; merging directly.');
+                await github.rest.pulls.merge({ owner, repo, pull_number: prNumber, merge_method: mergeMethod });
+                core.info(`Merged the pull request with the ${mergeMethod} method.`);
               } else if (/auto.?merge is not allowed|not allowed for this repository/i.test(message)) {
                 core.warning('Auto-merge is disabled for this repository; enable "Allow auto-merge" in the repository settings.');
               } else {
